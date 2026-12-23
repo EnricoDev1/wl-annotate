@@ -219,12 +219,11 @@ fn main() {
     wl::log(
         state.config.verbose,
         format_args!(
-            "ready: {} output(s), layer-shell {}, screencopy {}, viewporter {}, fractional-scale {}",
+            "ready: {} output(s), layer-shell {}, screencopy {}, viewporter {}",
             state.outputs.len(),
             if state.layer_shell.is_some() { "ok" } else { "MISSING" },
             if state.screencopy.is_some() { "ok" } else { "MISSING" },
             if state.viewporter.is_some() { "ok" } else { "MISSING" },
-            if state.fractional_scale.is_some() { "ok" } else { "MISSING" },
         ),
     );
 

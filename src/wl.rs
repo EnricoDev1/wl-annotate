@@ -20,10 +20,6 @@ use wayland_client::protocol::{
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
-use wayland_protocols::wp::fractional_scale::v1::client::{
-    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
-    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
-};
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
@@ -350,7 +346,6 @@ pub struct Session {
     pub canvas: Option<Canvas>,
     pub out: Option<OutBuf>,
     pub viewport: Option<WpViewport>,
-    pub fractional_scale: Option<WpFractionalScaleV1>,
     pub drawing: bool,
     pub last: Option<(f32, f32)>,
     pub visible: bool,
@@ -371,7 +366,6 @@ impl Session {
             canvas: None,
             out: None,
             viewport: None,
-            fractional_scale: None,
             drawing: false,
             last: None,
             visible: false,
@@ -412,7 +406,6 @@ pub struct State {
     pub layer_shell: Option<ZwlrLayerShellV1>,
     pub screencopy: Option<ZwlrScreencopyManagerV1>,
     pub viewporter: Option<WpViewporter>,
-    pub fractional_scale: Option<WpFractionalScaleManagerV1>,
     pub outputs: Vec<Output>,
     pub sessions: Vec<Session>,
     pub retired: Vec<Retired>,
@@ -453,7 +446,6 @@ impl State {
             layer_shell: None,
             screencopy: None,
             viewporter: None,
-            fractional_scale: None,
             outputs: Vec::new(),
             sessions: Vec::new(),
             retired: Vec::new(),
@@ -543,9 +535,6 @@ impl State {
         for mut s in sessions {
             if let Some(layer) = s.layer.take() {
                 layer.destroy();
-            }
-            if let Some(fs) = s.fractional_scale.take() {
-                fs.destroy();
             }
             if let Some(viewport) = s.viewport.take() {
                 viewport.destroy();
@@ -787,10 +776,6 @@ impl State {
             .viewporter
             .as_ref()
             .map(|vp| vp.get_viewport(&surface, qh, ()));
-        let fractional_scale = self
-            .fractional_scale
-            .as_ref()
-            .map(|fs| fs.get_fractional_scale(&surface, qh, output_name));
         let layer = ls.get_layer_surface(
             &surface,
             Some(&output),
@@ -810,7 +795,6 @@ impl State {
         s.wl_surface = Some(surface);
         s.layer = Some(layer);
         s.viewport = viewport;
-        s.fractional_scale = fractional_scale;
         log(self.verbose(), format_args!("captured output {output_name}: {cw}x{ch}"));
     }
 
@@ -1030,14 +1014,6 @@ impl State {
                     let end = version.min(1).min(WpViewporter::interface().version).max(1);
                     self.viewporter = Some(registry.bind(name, end, qh, ()));
                     log(v, format_args!("bound wp_viewporter v{end}"));
-                }
-            }
-            "wp_fractional_scale_manager_v1" => {
-                if self.fractional_scale.is_none() {
-                    let end =
-                        version.min(1).min(WpFractionalScaleManagerV1::interface().version).max(1);
-                    self.fractional_scale = Some(registry.bind(name, end, qh, ()));
-                    log(v, format_args!("bound wp_fractional_scale_manager_v1 v{end}"));
                 }
             }
             "zwlr_screencopy_manager_v1" => {
@@ -1602,24 +1578,6 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for State {
     }
 }
 
-impl Dispatch<WpFractionalScaleV1, u32> for State {
-    fn event(
-        state: &mut State,
-        _fractional_scale: &WpFractionalScaleV1,
-        event: wp_fractional_scale_v1::Event,
-        &output_name: &u32,
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
-        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            log(
-                state.verbose(),
-                format_args!("output {output_name}: preferred fractional scale {scale}/120"),
-            );
-        }
-    }
-}
-
 wayland_client::delegate_noop!(State: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(State: ignore wl_buffer::WlBuffer);
 wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
@@ -1629,7 +1587,6 @@ wayland_client::delegate_noop!(State: ignore wayland_protocols_wlr::layer_shell:
 wayland_client::delegate_noop!(State: ignore ZwlrScreencopyManagerV1);
 wayland_client::delegate_noop!(State: ignore WpViewport);
 wayland_client::delegate_noop!(State: ignore WpViewporter);
-wayland_client::delegate_noop!(State: ignore WpFractionalScaleManagerV1);
 
 #[cfg(test)]
 mod tests {
