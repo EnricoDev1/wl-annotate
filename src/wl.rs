@@ -20,6 +20,9 @@ use wayland_client::protocol::{
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
@@ -319,9 +322,14 @@ pub struct CursorBuf {
     pub surface: wl_surface::WlSurface,
     pool: Option<wl_shm_pool::WlShmPool>,
     buf: Option<wl_buffer::WlBuffer>,
+    /// Maps the native-resolution ring buffer onto the logical cursor size.
+    viewport: Option<WpViewport>,
     /// committed buffer side length, device px
     size: u32,
-    scale: i32,
+    /// logical cursor side length (the viewport destination)
+    logical_size: u32,
+    /// wl_surface buffer scale (1 when a viewport is used)
+    buffer_scale: i32,
 }
 
 pub struct Session {
@@ -333,9 +341,11 @@ pub struct Session {
     pub wl_surface: Option<wl_surface::WlSurface>,
     pub layer: Option<ZwlrLayerSurfaceV1>,
     pub logical: (u32, u32),
-    pub scale: i32,
+    /// Physical pixels per logical pixel (fractional at e.g. 1.25).
+    pub scale: f32,
     pub canvas: Option<Canvas>,
     pub out: Option<OutBuf>,
+    pub viewport: Option<WpViewport>,
     pub drawing: bool,
     pub last: Option<(f32, f32)>,
     pub visible: bool,
@@ -352,13 +362,36 @@ impl Session {
             wl_surface: None,
             layer: None,
             logical: (0, 0),
-            scale: 1,
+            scale: 1.0,
             canvas: None,
             out: None,
+            viewport: None,
             drawing: false,
             last: None,
             visible: false,
         }
+    }
+}
+
+/// Buffer geometry for an overlay surface configured at `width` x `height`
+/// logical pixels. With `wp_viewporter` the buffer keeps the capture's native
+/// resolution and the viewport maps it onto the logical surface size, so at
+/// fractional scales (e.g. 1.25: 3440x1440 physical, 2752x1152 logical) the
+/// compositor samples the capture 1:1 instead of us resampling it. Without a
+/// viewporter, fall back to an integer buffer scale.
+/// Returns (buffer width, buffer height, canvas px per logical px, wl buffer scale).
+fn overlay_geometry(
+    img_width: u32,
+    img_height: u32,
+    width: u32,
+    height: u32,
+    has_viewport: bool,
+) -> (u32, u32, f32, i32) {
+    if has_viewport {
+        (img_width, img_height, img_width as f32 / width.max(1) as f32, 1)
+    } else {
+        let scale = std::cmp::max(1, (img_width as f64 / width.max(1) as f64).round() as i32);
+        (width * scale as u32, height * scale as u32, scale as f32, scale)
     }
 }
 
@@ -372,6 +405,7 @@ pub struct State {
     pub keyboard: Option<wl_keyboard::WlKeyboard>,
     pub layer_shell: Option<ZwlrLayerShellV1>,
     pub screencopy: Option<ZwlrScreencopyManagerV1>,
+    pub viewporter: Option<WpViewporter>,
     pub outputs: Vec<Output>,
     pub sessions: Vec<Session>,
     pub retired: Vec<Retired>,
@@ -411,6 +445,7 @@ impl State {
             keyboard: None,
             layer_shell: None,
             screencopy: None,
+            viewporter: None,
             outputs: Vec::new(),
             sessions: Vec::new(),
             retired: Vec::new(),
@@ -501,6 +536,9 @@ impl State {
             if let Some(layer) = s.layer.take() {
                 layer.destroy();
             }
+            if let Some(viewport) = s.viewport.take() {
+                viewport.destroy();
+            }
             if let Some(surf) = s.wl_surface.take() {
                 surf.destroy();
             }
@@ -519,6 +557,9 @@ impl State {
         self.keyboard_session = None;
         self.pointer_pos = None;
         if let Some(cursor) = self.cursor.take() {
+            if let Some(viewport) = cursor.viewport {
+                viewport.destroy();
+            }
             cursor.surface.destroy();
             self.retired.push(Retired { pool: cursor.pool, buf: cursor.buf });
         }
@@ -536,23 +577,43 @@ impl State {
             .pointer_session
             .and_then(|i| self.sessions.get(i))
             .map(|s| s.scale)
-            .unwrap_or(1)
-            .max(1);
+            .unwrap_or(1.0)
+            .max(1.0);
         let pen = self.pen;
+        let has_viewport = self.viewporter.is_some();
+        // With a viewport the ring buffer stays at native device resolution
+        // and is mapped onto the logical cursor size. Without one, fall back
+        // to an integer buffer scale.
+        let buffer_scale = if has_viewport { 1 } else { scale.round().max(1.0) as i32 };
+        let device_scale = if has_viewport { scale } else { buffer_scale as f32 };
         // ring diameter in device px, with room for the outer stroke
-        let d = (pen * scale as f32).round().max(4.0) as u32;
+        let d = (pen * device_scale).round().max(4.0) as u32;
         let size = d + 6;
+        let logical_size = if has_viewport {
+            (size as f32 / scale).round().max(1.0) as u32
+        } else {
+            (size / buffer_scale as u32).max(1)
+        };
 
         let needs_rebuild = match &self.cursor {
-            Some(c) => c.size != size || c.scale != scale,
+            Some(c) => {
+                c.size != size || c.logical_size != logical_size || c.buffer_scale != buffer_scale
+            }
             None => {
                 let Some(comp) = self.compositor.clone() else { return };
+                let surface = comp.create_surface(&self.qh, ());
+                let viewport = self
+                    .viewporter
+                    .as_ref()
+                    .map(|vp| vp.get_viewport(&surface, &self.qh, ()));
                 self.cursor = Some(CursorBuf {
-                    surface: comp.create_surface(&self.qh, ()),
+                    surface,
                     pool: None,
                     buf: None,
+                    viewport,
                     size: 0,
-                    scale: 0,
+                    logical_size: 0,
+                    buffer_scale: 0,
                 });
                 true
             }
@@ -600,11 +661,15 @@ impl State {
                 (),
             );
             let surface = self.cursor.as_ref().unwrap().surface.clone();
+            let viewport = self.cursor.as_ref().unwrap().viewport.clone();
             let (old_pool, old_buf) = {
                 let c = self.cursor.as_mut().unwrap();
                 (c.pool.take(), c.buf.take())
             };
-            surface.set_buffer_scale(scale);
+            surface.set_buffer_scale(buffer_scale);
+            if let Some(viewport) = &viewport {
+                viewport.set_destination(logical_size as i32, logical_size as i32);
+            }
             surface.attach(Some(&buf), 0, 0);
             surface.damage_buffer(0, 0, size as i32, size as i32);
             surface.commit();
@@ -616,16 +681,18 @@ impl State {
                 surface,
                 pool: Some(pool),
                 buf: Some(buf),
+                viewport,
                 size,
-                scale,
+                logical_size,
+                buffer_scale,
             };
         }
 
         let c = self.cursor.as_ref().expect("cursor exists");
         // hotspot: center of the ring, in cursor-surface logical coordinates
-        let hotspot = ((size / 2) as f32 / scale as f32).round() as i32;
+        let hotspot = (c.logical_size as f32 / 2.0).round() as i32;
         pointer.set_cursor(serial, Some(&c.surface), hotspot, hotspot);
-        log(true, format_args!("cursor: ring {size}px, pen {pen:.1} (scale {scale})"));
+        log(true, format_args!("cursor: ring {size}px, pen {pen:.1} (scale {scale:.2})"));
     }
 
     fn clear_all(&mut self) {
@@ -705,6 +772,10 @@ impl State {
         };
         let Some(output) = self.output_proxy(output_name) else { return };
         let surface = comp.create_surface(qh, ());
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&surface, qh, ()));
         let layer = ls.get_layer_surface(
             &surface,
             Some(&output),
@@ -723,6 +794,7 @@ impl State {
         s.img = Some(img);
         s.wl_surface = Some(surface);
         s.layer = Some(layer);
+        s.viewport = viewport;
         log(self.verbose(), format_args!("captured output {output_name}: {cw}x{ch}"));
     }
 
@@ -740,11 +812,10 @@ impl State {
             }
         }
         let Some(img) = self.sessions[idx].img.clone() else { return };
-        let scale = std::cmp::max(1, (img.width as f64 / width.max(1) as f64).round() as i32);
-        let bw = width * scale as u32;
-        let bh = height * scale as u32;
-        let canvas = Canvas::new(&img, bw, bh);
-        let Some(canvas) = canvas else {
+        let has_viewport = self.sessions[idx].viewport.is_some();
+        let (bw, bh, scale, buffer_scale) =
+            overlay_geometry(img.width, img.height, width, height, has_viewport);
+        let Some(canvas) = Canvas::new(&img, bw, bh) else {
             self.fail_session(idx, "unsupported capture pixel format");
             return;
         };
@@ -783,7 +854,10 @@ impl State {
 
         let s = &mut self.sessions[idx];
         let Some(surface) = s.wl_surface.clone() else { return };
-        surface.set_buffer_scale(scale);
+        surface.set_buffer_scale(buffer_scale);
+        if let Some(viewport) = &s.viewport {
+            viewport.set_destination(width as i32, height as i32);
+        }
         surface.attach(Some(&buf), 0, 0);
         surface.damage_buffer(0, 0, bw as i32, bh as i32);
         surface.commit();
@@ -794,7 +868,10 @@ impl State {
         s.visible = true;
         log(
             self.verbose(),
-            format_args!("output {output_name}: overlay mapped at {}x{} (scale {scale})", bw, bh),
+            format_args!(
+                "output {output_name}: overlay mapped at {bw}x{bh} (scale {scale:.2}, buffer scale {buffer_scale}, viewport {})",
+                if has_viewport { "on" } else { "off" }
+            ),
         );
     }
 
@@ -832,7 +909,7 @@ impl State {
             let bx = x as f32 / lw * canvas.width as f32;
             let by = y as f32 / lh * canvas.height as f32;
             let last = s.last.unwrap_or((bx, by));
-            let rect = canvas.stroke_segment(last.0, last.1, bx, by, pen * s.scale as f32, color);
+            let rect = canvas.stroke_segment(last.0, last.1, bx, by, pen * s.scale, color);
             s.last = Some((bx, by));
             rect
         };
@@ -858,7 +935,7 @@ impl State {
                     let by = y / lh * canvas.height as f32;
                     s.last = Some((bx, by));
                     // draw a dot so a simple click leaves a mark
-                    canvas.stroke_segment(bx, by, bx + 0.01, by + 0.01, pen * s.scale as f32, color)
+                    canvas.stroke_segment(bx, by, bx + 0.01, by + 0.01, pen * s.scale, color)
                 };
                 if let Some(rect) = dirty {
                     self.redraw(idx, rect);
@@ -930,6 +1007,13 @@ impl State {
                     if let Some(ls) = &self.layer_shell {
                         log(v, format_args!("bound zwlr_layer_shell_v1 v{}", ls.version()));
                     }
+                }
+            }
+            "wp_viewporter" => {
+                if self.viewporter.is_none() {
+                    let end = version.min(1).min(WpViewporter::interface().version).max(1);
+                    self.viewporter = Some(registry.bind(name, end, qh, ()));
+                    log(v, format_args!("bound wp_viewporter v{end}"));
                 }
             }
             "zwlr_screencopy_manager_v1" => {
@@ -1501,6 +1585,8 @@ wayland_client::delegate_noop!(State: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(State: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(State: ignore wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1);
 wayland_client::delegate_noop!(State: ignore ZwlrScreencopyManagerV1);
+wayland_client::delegate_noop!(State: ignore WpViewport);
+wayland_client::delegate_noop!(State: ignore WpViewporter);
 
 #[cfg(test)]
 mod tests {
@@ -1617,5 +1703,32 @@ mod tests {
         assert_eq!(enc, KeyEncoding::RawEvdev { xkb_hits: 1 });
         assert_eq!(resolve_action(&mut enc, 30), Some(KeyAction::Undo)); // 'a': heal
         assert_eq!(enc, KeyEncoding::XkbPlus8 { raw_hits: 0 });
+    }
+
+    #[test]
+    fn fractional_scale_keeps_native_resolution_with_viewport() {
+        // 3440x1440 @ 1.25 -> compositor configures 2752x1152 logical.
+        assert_eq!(
+            overlay_geometry(3440, 1440, 2752, 1152, true),
+            (3440, 1440, 1.25, 1)
+        );
+    }
+
+    #[test]
+    fn integer_scales_keep_native_resolution_with_viewport() {
+        assert_eq!(overlay_geometry(1920, 1080, 1920, 1080, true), (1920, 1080, 1.0, 1));
+        assert_eq!(overlay_geometry(3840, 2160, 1920, 1080, true), (3840, 2160, 2.0, 1));
+    }
+
+    #[test]
+    fn without_viewport_falls_back_to_integer_buffer_scale() {
+        assert_eq!(
+            overlay_geometry(3440, 1440, 2752, 1152, false),
+            (2752, 1152, 1.0, 1)
+        );
+        assert_eq!(
+            overlay_geometry(3840, 2160, 1920, 1080, false),
+            (3840, 2160, 2.0, 2)
+        );
     }
 }

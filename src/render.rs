@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use tiny_skia::{
-    LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
+    FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
 };
 use wayland_client::protocol::wl_shm::Format;
 use wayland_client::WEnum;
@@ -155,21 +155,31 @@ fn paint_seg(frame: &mut Pixmap, seg: &Seg, width: u32, height: u32) -> Option<D
 }
 
 impl Canvas {
-    /// Build a canvas of `width`x`height` (buffer pixels) from a captured image,
-    /// scaling the image if the sizes differ.
+    /// Build a canvas of `width`x`height` (buffer pixels) from a captured image.
+    /// When the sizes already match, the capture is used as-is (the common case
+    /// with fractional scaling: buffer = native capture, viewport = logical
+    /// size). Otherwise the image is resampled with a high-quality filter.
     pub fn new(img: &CapturedImage, width: u32, height: u32) -> Option<Canvas> {
         let src = img.to_pixmap()?;
-        let mut frame = Pixmap::new(width, height)?;
-        let sx = width as f32 / img.width as f32;
-        let sy = height as f32 / img.height as f32;
-        frame.as_mut().draw_pixmap(
-            0,
-            0,
-            src.as_ref(),
-            &PixmapPaint::default(),
-            Transform::from_scale(sx, sy),
-            None,
-        );
+        let frame = if width == img.width && height == img.height {
+            src
+        } else {
+            let mut frame = Pixmap::new(width, height)?;
+            let sx = width as f32 / img.width as f32;
+            let sy = height as f32 / img.height as f32;
+            frame.as_mut().draw_pixmap(
+                0,
+                0,
+                src.as_ref(),
+                &PixmapPaint {
+                    quality: FilterQuality::Bicubic,
+                    ..PixmapPaint::default()
+                },
+                Transform::from_scale(sx, sy),
+                None,
+            );
+            frame
+        };
         let bg = frame.clone();
         Some(Canvas {
             width,
