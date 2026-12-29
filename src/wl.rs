@@ -91,6 +91,11 @@ const KEY_B_EVDEV: u32 = 48;
 const KEY_M_EVDEV: u32 = 50;
 const KEY_W_EVDEV: u32 = 17;
 const KEY_U_EVDEV: u32 = 22;
+const KEY_H_EVDEV: u32 = 35;
+
+/// Highlighter strokes are this many times wider than the pen and translucent.
+const HIGHLIGHTER_WIDTH_FACTOR: f32 = 4.0;
+const HIGHLIGHTER_ALPHA: u8 = 115;
 
 /// xkb modifier bit for Shift (wl_keyboard.modifiers, mods_depressed).
 const MOD_SHIFT: u32 = 0x1;
@@ -109,6 +114,7 @@ enum KeyAction {
     Clear,
     Save,
     Undo, // u: undo, or redo when Shift is held
+    Highlighter, // h: toggle wide translucent strokes
     Color(&'static str, [u8; 4]),
 }
 
@@ -141,6 +147,7 @@ fn action_for_evdev(code: u32) -> Option<KeyAction> {
         KEY_C_EVDEV => Some(Clear),
         KEY_S_EVDEV => Some(Save),
         KEY_U_EVDEV => Some(Undo),
+        KEY_H_EVDEV => Some(Highlighter),
         KEY_R_EVDEV => Some(Color("red", RED)),
         KEY_G_EVDEV => Some(Color("green", GREEN)),
         KEY_B_EVDEV => Some(Color("blue", BLUE)),
@@ -448,6 +455,8 @@ pub struct State {
     pub key_encoding: KeyEncoding,
     pub pointer_pos: Option<(f32, f32)>,
     pub pen: f32,
+    /// Highlighter mode: wide translucent strokes.
+    pub highlighter: bool,
 }
 
 pub fn log(verbose: bool, args: std::fmt::Arguments) {
@@ -484,6 +493,7 @@ impl State {
             key_encoding: KeyEncoding::Unknown,
             pointer_pos: None,
             pen,
+            highlighter: false,
         }
     }
 
@@ -618,6 +628,20 @@ impl State {
         self.cursor_serial = None;
     }
 
+    /// Effective stroke width and color for the current mode (pen or
+    /// highlighter).
+    fn stroke_params(&self) -> (f32, [u8; 4]) {
+        let c = self.config.color;
+        if self.highlighter {
+            (
+                self.pen * HIGHLIGHTER_WIDTH_FACTOR,
+                [c[0], c[1], c[2], HIGHLIGHTER_ALPHA],
+            )
+        } else {
+            (self.pen, c)
+        }
+    }
+
     /// Build/refresh the ring cursor surface and install it as this pointer's
     /// cursor. Called on pointer enter and whenever the pen size changes.
     /// `serial` comes from the last wl_POINTER Enter; stored for later updates.
@@ -631,7 +655,7 @@ impl State {
             .map(|s| s.scale)
             .unwrap_or(1.0)
             .max(1.0);
-        let pen = self.pen;
+        let pen = self.stroke_params().0;
         let has_viewport = self.viewporter.is_some();
         // With a viewport the ring buffer stays at native device resolution
         // and is mapped onto the logical cursor size. Without one, fall back
@@ -972,8 +996,7 @@ impl State {
 
     fn pointer_motion(&mut self, idx: usize, x: f64, y: f64) {
         self.pointer_pos = Some((x as f32, y as f32));
-        let pen = self.pen;
-        let color = self.config.color;
+        let (pen, color) = self.stroke_params();
         let dirty = {
             let Some(s) = self.sessions.get_mut(idx) else { return };
             if !s.drawing {
@@ -994,8 +1017,7 @@ impl State {
     }
 
     fn pointer_button(&mut self, idx: usize, button: u32, pressed: bool) {
-        let pen = self.pen;
-        let color = self.config.color;
+        let (pen, color) = self.stroke_params();
         match (button, pressed) {
             (BTN_LEFT, true) => {
                 let Some((x, y)) = self.pointer_pos else { return };
@@ -1507,6 +1529,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                     KeyAction::Color(name, color) => {
                         state.config.color = color;
                         log(true, format_args!("pen color: {name}"));
+                    }
+                    KeyAction::Highlighter => {
+                        state.highlighter = !state.highlighter;
+                        log(
+                            true,
+                            format_args!(
+                                "highlighter {}",
+                                if state.highlighter { "on" } else { "off" }
+                            ),
+                        );
+                        state.update_cursor(None);
                     }
                     KeyAction::Undo => {
                         let target = state.keyboard_session.or(state.pointer_session);

@@ -62,6 +62,7 @@ wl-annotate --once
 | `r` `b` `g` `m` `w` | Pen color |
 | `u` | Undo (last drag or clear) |
 | `Shift+u` | Redo |
+| `h` | Toggle highlighter (wide translucent strokes) |
 | `c` / right click | Clear annotations |
 | `s` | Save PNG snapshot(s) |
 | `q` / `Esc` | Stop drawing (drawing is kept for the next session) |

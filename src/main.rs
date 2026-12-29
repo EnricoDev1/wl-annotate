@@ -56,6 +56,7 @@ IN-SESSION KEYS (while drawing):
     shift+q (shift+Esc)   stop drawing and erase it (nothing on re-open)
     u                     undo the last stroke (drag); also undoes a clear
     shift+u               redo what was undone
+    h                     toggle highlighter (wide, translucent strokes)
     c                     clear annotations
     s                     save PNG snapshot(s)
     r b g m w             pen color: red, blue, green, magenta, white

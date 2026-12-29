@@ -112,15 +112,42 @@ pub struct Canvas {
     redo_stack: Vec<Action>,
     /// Segments of the drag in progress (since button press).
     current: Option<Vec<Seg>>,
+    /// Frame as it was before the drag in progress, plus every completed
+    /// pen/color group of that drag baked in. Translucent (highlighter)
+    /// strokes re-composite each motion's small dirty rect from this base, so
+    /// overlapping joints never darken - without re-stroking the whole drag.
+    pre_drag: Option<Pixmap>,
+    /// Opaque coverage of the translucent group being drawn: segment strokes
+    /// at full alpha, composited onto the dirty rect once per motion.
+    hl_cov: Option<Pixmap>,
+    /// The (pen, color) of the group currently accumulating in `hl_cov`.
+    hl_group: Option<(f32, [u8; 4])>,
 }
 
 /// Paint one segment into `frame` (buffer pixels), clipped to the canvas.
+/// Paint one segment into `frame` (canvas coordinates), clipped to the canvas.
 fn paint_seg(frame: &mut Pixmap, seg: &Seg, width: u32, height: u32) -> Option<DirtyRect> {
+    paint_seg_at(frame, seg, width, height, 0, 0)
+}
+
+/// Paint one segment with its coordinates offset by (-ox, -oy), clipped to a
+/// `width` x `height` target. Used to paint into bbox-sized scratch pixmaps.
+fn paint_seg_at(
+    frame: &mut Pixmap,
+    seg: &Seg,
+    width: u32,
+    height: u32,
+    ox: i32,
+    oy: i32,
+) -> Option<DirtyRect> {
     let margin = seg.pen.max(0.5) / 2.0 + 3.0;
-    let min_x = (seg.x0.min(seg.x1) - margin).floor().max(0.0) as i32;
-    let min_y = (seg.y0.min(seg.y1) - margin).floor().max(0.0) as i32;
-    let max_x = (seg.x0.max(seg.x1) + margin).ceil().min(width as f32) as i32;
-    let max_y = (seg.y0.max(seg.y1) + margin).ceil().min(height as f32) as i32;
+    // clip in canvas space: the target holds the canvas region [ox, ox+w] x [oy, oy+h]
+    let min_x = (seg.x0.min(seg.x1) - margin).floor().max(ox as f32) as i32;
+    let min_y = (seg.y0.min(seg.y1) - margin).floor().max(oy as f32) as i32;
+    let max_x =
+        (seg.x0.max(seg.x1) + margin).ceil().min((ox + width as i32) as f32) as i32;
+    let max_y =
+        (seg.y0.max(seg.y1) + margin).ceil().min((oy + height as i32) as f32) as i32;
     let (bw, bh) = (max_x - min_x, max_y - min_y);
     if bw <= 0 || bh <= 0 {
         return None;
@@ -144,14 +171,83 @@ fn paint_seg(frame: &mut Pixmap, seg: &Seg, width: u32, height: u32) -> Option<D
         .as_mut()
         .stroke_path(&path, &paint, &stroke, Transform::default(), None);
     frame.as_mut().draw_pixmap(
-        min_x,
-        min_y,
+        min_x - ox,
+        min_y - oy,
         scratch.as_ref(),
         &PixmapPaint::default(),
         Transform::default(),
         None,
     );
     Some(DirtyRect { x: min_x, y: min_y, w: bw as u32, h: bh as u32 })
+}
+
+/// Bounding box (canvas coordinates) of a group of segments, with the same
+/// stroke margin paint_seg uses.
+fn group_rect(segs: &[Seg], width: u32, height: u32) -> Option<DirtyRect> {
+    let first = segs.first()?;
+    let margin = first.pen.max(0.5) / 2.0 + 3.0;
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for s in segs {
+        min_x = min_x.min(s.x0.min(s.x1));
+        min_y = min_y.min(s.y0.min(s.y1));
+        max_x = max_x.max(s.x0.max(s.x1));
+        max_y = max_y.max(s.y0.max(s.y1));
+    }
+    let min_x = (min_x - margin).floor().max(0.0) as i32;
+    let min_y = (min_y - margin).floor().max(0.0) as i32;
+    let max_x = (max_x + margin).ceil().min(width as f32) as i32;
+    let max_y = (max_y + margin).ceil().min(height as f32) as i32;
+    let (bw, bh) = (max_x - min_x, max_y - min_y);
+    if bw <= 0 || bh <= 0 {
+        return None;
+    }
+    Some(DirtyRect { x: min_x, y: min_y, w: bw as u32, h: bh as u32 })
+}
+
+/// Composite a translucent group (one pen/color run) onto `base` with uniform
+/// alpha: paint the segments OPAQUE into a scratch coverage pixmap, then blend
+/// the whole coverage once at the group's alpha. Compositing once is what keeps
+/// the alpha uniform where segments overlap. `base` holds the canvas region
+/// [rect.x, rect.x + rect.w] x [rect.y, ...]; segments are painted at their
+/// canvas coordinates offset into that region.
+fn composite_group(base: &mut Pixmap, group: &[Seg], rect: &DirtyRect) {
+    let Some(first) = group.first() else { return };
+    let opacity = first.color[3] as f32 / 255.0;
+    let Some(mut cov) = Pixmap::new(rect.w, rect.h) else { return };
+    let mut cseg;
+    for seg in group {
+        cseg = *seg;
+        cseg.color = [seg.color[0], seg.color[1], seg.color[2], 255];
+        paint_seg_at(&mut cov, &cseg, rect.w, rect.h, rect.x, rect.y);
+    }
+    base.as_mut().draw_pixmap(
+        0,
+        0,
+        cov.as_ref(),
+        &PixmapPaint { opacity, ..PixmapPaint::default() },
+        Transform::default(),
+        None,
+    );
+}
+
+/// Split segments into maximal runs sharing pen and color (a drag can switch
+/// color or pen mode mid-way via keys).
+fn split_groups(segs: &[Seg]) -> Vec<&[Seg]> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for i in 1..=segs.len() {
+        let boundary = i == segs.len()
+            || segs[i].pen != segs[start].pen
+            || segs[i].color != segs[start].color;
+        if boundary {
+            groups.push(&segs[start..i]);
+            start = i;
+        }
+    }
+    groups
 }
 
 impl Canvas {
@@ -189,6 +285,9 @@ impl Canvas {
             history: Vec::new(),
             redo_stack: Vec::new(),
             current: None,
+            pre_drag: None,
+            hl_cov: None,
+            hl_group: None,
         })
     }
 
@@ -198,6 +297,9 @@ impl Canvas {
         self.end_step(); // commit a dangling step if any
         self.redo_stack.clear();
         self.current = Some(Vec::new());
+        self.pre_drag = None;
+        self.hl_cov = None;
+        self.hl_group = None;
     }
 
     /// Commit the drag in progress to the undo history (button release).
@@ -207,10 +309,38 @@ impl Canvas {
                 self.history.push(Action::Draw(step));
             }
         }
+        self.pre_drag = None;
+        self.hl_cov = None;
+        self.hl_group = None;
+    }
+
+    /// Bake the accumulated coverage of the current translucent group into
+    /// the base, so the next group composites on top of its result.
+    fn bake_group(&mut self) {
+        if let (Some(base), Some(cov), Some((_, color))) =
+            (self.pre_drag.as_mut(), self.hl_cov.take(), self.hl_group.take())
+        {
+            let opacity = color[3] as f32 / 255.0;
+            base.as_mut().draw_pixmap(
+                0,
+                0,
+                cov.as_ref(),
+                &PixmapPaint { opacity, ..PixmapPaint::default() },
+                Transform::default(),
+                None,
+            );
+        }
     }
 
     /// Draw one pen segment (buffer pixel coordinates) and return the region
     /// of the canvas that changed. Returns None if nothing was drawn.
+    ///
+    /// Opaque strokes paint directly into the frame. Translucent strokes
+    /// (highlighter, color[3] < 255) would darken where segments overlap, so
+    /// they accumulate in an opaque coverage layer and each motion blends
+    /// only the new segment's dirty rect from the pre-drag base: uniform
+    /// alpha at the joints, cost proportional to the new segment, not to the
+    /// drag length.
     pub fn stroke_segment(
         &mut self,
         x0: f32,
@@ -224,7 +354,50 @@ impl Canvas {
         if let Some(step) = self.current.as_mut() {
             step.push(seg);
         }
-        paint_seg(&mut self.frame, &seg, self.width, self.height)
+        if color[3] == 255 {
+            if self.pre_drag.is_some() {
+                // opaque stroke inside a drag that already has translucent
+                // content: it must be part of the base for later groups
+                self.bake_group();
+                let base = self.pre_drag.as_mut().unwrap();
+                paint_seg(base, &seg, self.width, self.height);
+            }
+            return paint_seg(&mut self.frame, &seg, self.width, self.height);
+        }
+        // translucent
+        if self.pre_drag.is_none() {
+            self.pre_drag = Some(self.frame.clone());
+        }
+        if self.hl_group != Some((pen, color)) {
+            self.bake_group();
+            self.hl_cov = Some(Pixmap::new(self.width, self.height)?);
+            self.hl_group = Some((pen, color));
+        }
+        let cov = self.hl_cov.as_mut().unwrap();
+        let mut cseg = seg;
+        cseg.color = [color[0], color[1], color[2], 255];
+        let rect = paint_seg(cov, &cseg, self.width, self.height)?;
+        let ir = tiny_skia::IntRect::from_xywh(rect.x, rect.y, rect.w, rect.h)?;
+        let opacity = color[3] as f32 / 255.0;
+        let mut region = self.pre_drag.as_ref()?.clone_rect(ir)?;
+        let cov_rect = cov.clone_rect(ir)?;
+        region.as_mut().draw_pixmap(
+            0,
+            0,
+            cov_rect.as_ref(),
+            &PixmapPaint { opacity, ..PixmapPaint::default() },
+            Transform::default(),
+            None,
+        );
+        self.frame.as_mut().draw_pixmap(
+            rect.x,
+            rect.y,
+            region.as_ref(),
+            &PixmapPaint::default(),
+            Transform::default(),
+            None,
+        );
+        Some(rect)
     }
 
     /// Erase all strokes, restoring the frozen background. Returns the region
@@ -292,8 +465,47 @@ impl Canvas {
         for action in &self.history {
             match action {
                 Action::Draw(segs) => {
-                    for seg in segs {
-                        paint_seg(&mut frame, seg, self.width, self.height);
+                    if segs.iter().any(|s| s.color[3] < 255) {
+                        // mirror live drawing exactly: start from the region
+                        // as it was before the drag, then composite each
+                        // pen/color group once, so undo/redo and session
+                        // restore are byte-identical to the live drag
+                        if let Some(rect) = group_rect(segs, self.width, self.height) {
+                            if let Some(ir) = tiny_skia::IntRect::from_xywh(
+                                rect.x, rect.y, rect.w, rect.h,
+                            ) {
+                                if let Some(mut region) = frame.clone_rect(ir) {
+                                    for g in split_groups(segs) {
+                                        if g[0].color[3] == 255 {
+                                            for seg in g {
+                                                paint_seg_at(
+                                                    &mut region,
+                                                    seg,
+                                                    rect.w,
+                                                    rect.h,
+                                                    rect.x,
+                                                    rect.y,
+                                                );
+                                            }
+                                        } else {
+                                            composite_group(&mut region, g, &rect);
+                                        }
+                                    }
+                                    frame.as_mut().draw_pixmap(
+                                        rect.x,
+                                        rect.y,
+                                        region.as_ref(),
+                                        &PixmapPaint::default(),
+                                        Transform::default(),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        for seg in segs {
+                            paint_seg(&mut frame, seg, self.width, self.height);
+                        }
                     }
                 }
                 Action::Clear => {
@@ -671,5 +883,167 @@ mod tests {
         assert!(c.undo().is_none(), "nothing left to undo after take");
         // restoring nothing is a no-op
         assert!(!c.restore(Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn translucent_strokes_keep_uniform_alpha() {
+        // overlapping translucent segments must not darken at the joints
+        let img = img_argb(64, 16, [0, 0, 255, 255]); // red background
+        let mut c = Canvas::new(&img, 64, 16).unwrap();
+        let hl = [0, 255, 0, 100];
+        c.begin_step();
+        c.stroke_segment(4.0, 8.0, 16.0, 8.0, 6.0, hl);
+        c.stroke_segment(16.0, 8.0, 28.0, 8.0, 6.0, hl);
+        c.stroke_segment(28.0, 8.0, 40.0, 8.0, 6.0, hl);
+        c.end_step();
+        // joint between segment 1 and 2 vs the middle of segment 1:
+        // both must be the same single composite, not double-darkened
+        let mid = pixel(&c.frame, 10, 8, 64);
+        let joint = pixel(&c.frame, 16, 8, 64);
+        assert_eq!(mid, joint, "joint must not be darker: {mid:?} vs {joint:?}");
+        // and it must actually be translucent: red bg blended with green
+        assert_ne!(mid, [0, 255, 0, 255], "must not be opaque green");
+        assert!(mid[1] > 80, "should be greenish: {mid:?}");
+    }
+
+    #[test]
+    fn translucent_replay_matches_live() {
+        // undo/redo/session-restore must reproduce the live drag byte for byte
+        let img = img_argb(64, 16, [0, 0, 255, 255]);
+        let mut c = Canvas::new(&img, 64, 16).unwrap();
+        c.begin_step();
+        c.stroke_segment(4.0, 8.0, 16.0, 8.0, 6.0, [0, 255, 0, 100]);
+        c.stroke_segment(16.0, 8.0, 28.0, 8.0, 6.0, [0, 255, 0, 100]);
+        c.stroke_segment(28.0, 8.0, 40.0, 8.0, 6.0, [0, 255, 0, 100]);
+        c.end_step();
+        c.begin_step();
+        c.stroke_segment(50.0, 4.0, 50.0, 12.0, 2.0, [0, 255, 0, 255]); // opaque pen too
+        c.end_step();
+        let live = c.frame.data().to_vec();
+        // full replay via undo + redo
+        c.undo();
+        c.undo();
+        assert!(c.redo().is_some());
+        assert!(c.redo().is_some());
+        assert_eq!(c.frame.data(), &live[..], "redo replay must equal live");
+        // and via a fresh canvas (session restore)
+        let (history, redo) = {
+            let mut c2 = Canvas::new(&img, 64, 16).unwrap();
+            c2.begin_step();
+            c2.stroke_segment(4.0, 8.0, 16.0, 8.0, 6.0, [0, 255, 0, 100]);
+            c2.stroke_segment(16.0, 8.0, 28.0, 8.0, 6.0, [0, 255, 0, 100]);
+            c2.stroke_segment(28.0, 8.0, 40.0, 8.0, 6.0, [0, 255, 0, 100]);
+            c2.end_step();
+            c2.begin_step();
+            c2.stroke_segment(50.0, 4.0, 50.0, 12.0, 2.0, [0, 255, 0, 255]);
+            c2.end_step();
+            c2.take_history()
+        };
+        let mut c3 = Canvas::new(&img, 64, 16).unwrap();
+        c3.restore(history, redo);
+        assert_eq!(c3.frame.data(), &live[..], "restore replay must equal live");
+    }
+
+    #[test]
+    fn opaque_strokes_unchanged_by_group_path() {
+        // opaque drags keep the legacy rendering; a straight line of several
+        // segments must look the same as one long segment
+        let img = img_argb(64, 16, [0, 0, 255, 255]);
+        let mut a = Canvas::new(&img, 64, 16).unwrap();
+        a.begin_step();
+        a.stroke_segment(4.0, 8.0, 16.0, 8.0, 4.0, [0, 255, 0, 255]);
+        a.stroke_segment(16.0, 8.0, 28.0, 8.0, 4.0, [0, 255, 0, 255]);
+        a.end_step();
+        let mut b = Canvas::new(&img, 64, 16).unwrap();
+        b.begin_step();
+        b.stroke_segment(4.0, 8.0, 28.0, 8.0, 4.0, [0, 255, 0, 255]);
+        b.end_step();
+        let (ha, _) = a.take_history();
+        let (hb, _) = b.take_history();
+        let mut ra = Canvas::new(&img, 64, 16).unwrap();
+        ra.restore(ha, Vec::new());
+        let mut rb = Canvas::new(&img, 64, 16).unwrap();
+        rb.restore(hb, Vec::new());
+        assert_eq!(ra.frame.data(), rb.frame.data(),
+            "multi-segment and single-segment opaque lines must replay identically");
+    }
+
+    /// One drag mixing translucent colors, opaque strokes and angled joints:
+    /// undo/redo replay must be byte-identical to the live result.
+    #[test]
+    fn mixed_drag_replay_matches_live() {
+        let img = img_argb(96, 48, [0, 0, 255, 255]);
+        let draw = |c: &mut Canvas| {
+            c.begin_step();
+            // translucent red, angled
+            c.stroke_segment(4.0, 4.0, 20.0, 20.0, 6.0, [255, 0, 0, 115]);
+            c.stroke_segment(20.0, 20.0, 36.0, 4.0, 6.0, [255, 0, 0, 115]);
+            // switch to translucent blue mid-drag
+            c.stroke_segment(36.0, 4.0, 52.0, 20.0, 6.0, [0, 0, 255, 115]);
+            c.stroke_segment(52.0, 20.0, 68.0, 4.0, 6.0, [0, 0, 255, 115]);
+            // opaque green in the middle of the drag
+            c.stroke_segment(10.0, 30.0, 60.0, 40.0, 3.0, [0, 255, 0, 255]);
+            // and back to translucent red crossing the opaque line
+            c.stroke_segment(20.0, 36.0, 50.0, 36.0, 8.0, [255, 0, 0, 115]);
+            c.end_step();
+        };
+        let mut c = Canvas::new(&img, 96, 48).unwrap();
+        draw(&mut c);
+        let live = c.frame.data().to_vec();
+        c.undo();
+        assert!(c.redo().is_some());
+        assert_eq!(c.frame.data(), &live[..], "redo replay must equal live");
+        let (history, redo) = {
+            let mut c2 = Canvas::new(&img, 96, 48).unwrap();
+            draw(&mut c2);
+            c2.take_history()
+        };
+        let mut c3 = Canvas::new(&img, 96, 48).unwrap();
+        c3.restore(history, redo);
+        assert_eq!(c3.frame.data(), &live[..], "restore replay must equal live");
+    }
+
+    #[test]
+    fn translucent_angled_joints_stay_uniform() {
+        // an angled joint must not be darker than mid-segment interiors
+        let img = img_argb(64, 16, [0, 0, 255, 255]);
+        let mut c = Canvas::new(&img, 64, 16).unwrap();
+        let hl = [0, 255, 0, 100];
+        c.begin_step();
+        c.stroke_segment(4.0, 4.0, 32.0, 12.0, 6.0, hl);
+        c.stroke_segment(32.0, 12.0, 60.0, 4.0, 6.0, hl);
+        c.end_step();
+        let mid = pixel(&c.frame, 18, 8, 64);
+        let joint = pixel(&c.frame, 32, 12, 64);
+        let mid2 = pixel(&c.frame, 46, 8, 64);
+        assert_eq!(mid, joint, "angled joint must not darken");
+        assert_eq!(mid, mid2, "second segment interior must match");
+    }
+
+    #[test]
+    fn translucent_drag_perf_smoke() {
+        // informational: a long fast highlighter drag on a full-HD+ canvas
+        // must stay cheap per motion (printed with --nocapture)
+        let img = img_argb(1920, 1200, [30, 30, 30, 255]);
+        let mut c = Canvas::new(&img, 1920, 1200).unwrap();
+        c.begin_step();
+        let hl = [255, 255, 0, 115];
+        let t0 = std::time::Instant::now();
+        let n = 400;
+        for i in 0..n {
+            // a sweeping diagonal covering most of the screen
+            let x = 40.0 + i as f32 * 4.6;
+            let y = 300.0 + (i as f32 * 2.2).sin() * 400.0;
+            let px = 40.0 + (i - 1) as f32 * 4.6;
+            let py = 300.0 + ((i - 1) as f32 * 2.2).sin() * 400.0;
+            c.stroke_segment(px, py, x, y, 16.0, hl);
+        }
+        let dt = t0.elapsed();
+        eprintln!(
+            "highlighter: {n} motions on 1920x1200: {:?} total, {:.1} us/motion",
+            dt,
+            dt.as_micros() as f64 / n as f64
+        );
+        c.end_step();
     }
 }
