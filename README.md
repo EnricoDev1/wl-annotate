@@ -64,7 +64,8 @@ wl-annotate --once
 | `Shift+u` | Redo |
 | `c` / right click | Clear annotations |
 | `s` | Save PNG snapshot(s) |
-| `q` / `Esc` | Stop drawing |
+| `q` / `Esc` | Stop drawing (drawing is kept for the next session) |
+| `Shift+q` / `Shift+Esc` | Stop drawing and erase it |
 | `wl-annotatectl` | `toggle`, `on`, `off`, `clear`, `save`, `status`, `quit` |
 | `SIGUSR1` / `SIGUSR2` | Toggle / clear |
 

@@ -33,7 +33,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 };
 
 use crate::config::Config;
-use crate::render::{self, Canvas, CapturedImage, DirtyRect};
+use crate::render::{self, Action, Canvas, CapturedImage, DirtyRect};
 
 /// A shared memory mapping of a memfd, unmapped on drop.
 pub struct ShmMap {
@@ -351,6 +351,25 @@ pub struct Session {
     pub visible: bool,
 }
 
+/// Annotations of one output kept across a deactivate/activate cycle, to be
+/// replayed over the next capture. Valid only when the geometry is unchanged:
+/// stroke coordinates are in buffer pixels.
+pub(crate) struct SavedDrawing {
+    output_name: u32,
+    logical: (u32, u32),
+    buffer: (u32, u32),
+    history: Vec<Action>,
+    redo: Vec<Action>,
+}
+
+impl SavedDrawing {
+    /// Does a newly configured overlay (logical size, buffer size) line up
+    /// pixel-perfect with the saved strokes?
+    fn matches(&self, logical: (u32, u32), buffer: (u32, u32)) -> bool {
+        self.logical == logical && self.buffer == buffer
+    }
+}
+
 impl Session {
     fn new(output_name: u32, frame: ZwlrScreencopyFrameV1) -> Session {
         Session {
@@ -408,6 +427,11 @@ pub struct State {
     pub viewporter: Option<WpViewporter>,
     pub outputs: Vec<Output>,
     pub sessions: Vec<Session>,
+    /// Annotations kept across a plain-q deactivate, restored when the same
+    /// output is activated again (daemon memory only: nothing is written to
+    /// disk, so a daemon restart or machine reboot drops them). Emptied by a
+    /// clean quit (Shift+q / Shift+Esc).
+    pub saved: Vec<SavedDrawing>,
     pub retired: Vec<Retired>,
     pub cursor: Option<CursorBuf>,
     pub cursor_serial: Option<u32>,
@@ -448,6 +472,7 @@ impl State {
             viewporter: None,
             outputs: Vec::new(),
             sessions: Vec::new(),
+            saved: Vec::new(),
             retired: Vec::new(),
             cursor: None,
             cursor_serial: None,
@@ -470,7 +495,7 @@ impl State {
         match cmd {
             Command::Toggle => {
                 if self.active {
-                    self.deactivate();
+                    self.deactivate(false);
                     "ok off".to_string()
                 } else {
                     self.activate()
@@ -478,7 +503,7 @@ impl State {
             }
             Command::On => self.activate(),
             Command::Off => {
-                self.deactivate();
+                self.deactivate(false);
                 if self.config.once {
                     self.quit = true;
                 }
@@ -494,7 +519,7 @@ impl State {
                 format!("{} ({} output(s) annotated)", if self.active { "active" } else { "inactive" }, n)
             }
             Command::Quit => {
-                self.deactivate();
+                self.deactivate(true);
                 self.quit = true;
                 "ok quit".to_string()
             }
@@ -526,13 +551,37 @@ impl State {
         "ok on".to_string()
     }
 
-    pub fn deactivate(&mut self) {
+    /// Tear down the overlay. With `clean` the annotations are discarded;
+    /// otherwise the per-output undo/redo history is kept in memory and
+    /// replayed over the next capture of the same geometry.
+    pub fn deactivate(&mut self, clean: bool) {
         if !self.active && self.sessions.is_empty() {
             return;
         }
-        log(self.verbose(), format_args!("deactivating, discarding annotations"));
+        log(
+            self.verbose(),
+            format_args!(
+                "deactivating, {} annotations",
+                if clean { "discarding" } else { "keeping" }
+            ),
+        );
         let sessions = std::mem::take(&mut self.sessions);
         for mut s in sessions {
+            if !clean {
+                if let Some(canvas) = s.canvas.as_mut() {
+                    let (history, redo) = canvas.take_history();
+                    if !history.is_empty() || !redo.is_empty() {
+                        self.saved.retain(|d| d.output_name != s.output_name);
+                        self.saved.push(SavedDrawing {
+                            output_name: s.output_name,
+                            logical: s.logical,
+                            buffer: (canvas.width, canvas.height),
+                            history,
+                            redo,
+                        });
+                    }
+                }
+            }
             if let Some(layer) = s.layer.take() {
                 layer.destroy();
             }
@@ -551,6 +600,9 @@ impl State {
             if let Some(cap) = s.cap.take() {
                 self.retired.push(Retired { pool: Some(cap.pool), buf: Some(cap.buf) });
             }
+        }
+        if clean {
+            self.saved.clear();
         }
         self.active = false;
         self.pointer_session = None;
@@ -815,10 +867,33 @@ impl State {
         let has_viewport = self.sessions[idx].viewport.is_some();
         let (bw, bh, scale, buffer_scale) =
             overlay_geometry(img.width, img.height, width, height, has_viewport);
-        let Some(canvas) = Canvas::new(&img, bw, bh) else {
-            self.fail_session(idx, "unsupported capture pixel format");
-            return;
+        let mut canvas = match Canvas::new(&img, bw, bh) {
+            Some(c) => c,
+            None => {
+                self.fail_session(idx, "unsupported capture pixel format");
+                return;
+            }
         };
+
+        // Replay annotations kept from the previous session over the fresh
+        // capture, if the geometry still lines up.
+        if let Some(pos) = self.saved.iter().position(|d| d.output_name == output_name) {
+            let saved = self.saved.remove(pos);
+            if saved.matches((width, height), (bw, bh)) {
+                let n = saved.history.len() + saved.redo.len();
+                if canvas.restore(saved.history, saved.redo) {
+                    log(
+                        self.verbose(),
+                        format_args!("output {output_name}: restored {n} annotation action(s) from the previous session"),
+                    );
+                }
+            } else {
+                log(
+                    self.verbose(),
+                    format_args!("output {output_name}: geometry changed, dropping saved annotations"),
+                );
+            }
+        }
 
         let size = (bw * bh * 4) as usize;
         let fd = match memfd_create("wl-annotate", MFdFlags::MFD_CLOEXEC) {
@@ -1411,8 +1486,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 let Some(action) = action else { return };
                 match action {
                     KeyAction::Quit => {
-                        log(true, format_args!("stop drawing (q/Esc)"));
-                        state.deactivate();
+                        let clean = state.mods & MOD_SHIFT != 0;
+                        log(
+                            true,
+                            format_args!(
+                                "stop drawing ({} q/Esc)",
+                                if clean { "clean" } else { "keeping" }
+                            ),
+                        );
+                        state.deactivate(clean);
                         if state.config.once {
                             state.quit = true;
                         }

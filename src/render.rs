@@ -261,6 +261,31 @@ impl Canvas {
         Some(DirtyRect { x: 0, y: 0, w: self.width, h: self.height })
     }
 
+    /// Take the undo/redo history out of the canvas, leaving it empty. Used to
+    /// keep annotations across a deactivate/activate cycle within the same
+    /// daemon: the segments are replayed over the next fresh capture by
+    /// restore().
+    pub fn take_history(&mut self) -> (Vec<Action>, Vec<Action>) {
+        self.end_step();
+        (
+            std::mem::take(&mut self.history),
+            std::mem::take(&mut self.redo_stack),
+        )
+    }
+
+    /// Restore a history taken by take_history() into this canvas (built over
+    /// a fresh capture of the same geometry) and replay it. Undo/redo work on
+    /// the restored history as usual. Returns true if anything was restored.
+    pub fn restore(&mut self, history: Vec<Action>, redo: Vec<Action>) -> bool {
+        if history.is_empty() && redo.is_empty() {
+            return false;
+        }
+        self.history = history;
+        self.redo_stack = redo;
+        self.rebuild_from_history();
+        true
+    }
+
     /// frame = background + replay of the full history.
     fn rebuild_from_history(&mut self) {
         let mut frame = self.bg.clone();
@@ -597,5 +622,54 @@ mod tests {
         assert!(dominated_by(pixel(&c.frame, 10, 12, 64), [255, 0, 0, 255]),
             "redo of a clear must wipe again");
         assert!(c.redo().is_none());
+    }
+
+    #[test]
+    fn restore_replays_history_over_fresh_background() {
+        // Session 1: two drags, then undo the second one, then quit.
+        let img = img_argb(64, 64, [255, 0, 0, 255]); // blue background
+        let mut c = Canvas::new(&img, 64, 64).unwrap();
+        c.begin_step();
+        c.stroke_segment(2.0, 2.0, 20.0, 20.0, 3.0, [0, 255, 0, 255]);
+        c.end_step();
+        c.begin_step();
+        c.stroke_segment(30.0, 30.0, 40.0, 40.0, 3.0, [0, 255, 0, 255]);
+        c.end_step();
+        c.undo(); // second drag gone, first stays
+        let (history, redo) = c.take_history();
+        assert_eq!(history.len(), 1, "one draw action kept");
+        assert_eq!(redo.len(), 1, "the undone drag is redoable after restore");
+
+        // Session 2: fresh capture of the same size, different content.
+        let img2 = img_argb(64, 64, [0, 0, 255, 255]); // red background
+        let mut c2 = Canvas::new(&img2, 64, 64).unwrap();
+        assert!(c2.restore(history, redo));
+        // first drag replayed over the new background
+        assert!(dominated_by(pixel(&c2.frame, 11, 11, 64), [0, 255, 0, 255]));
+        // second drag still absent, but redo brings it back
+        assert!(dominated_by(pixel(&c2.frame, 38, 38, 64), [255, 0, 0, 255]),
+            "undone drag must not reappear");
+        c2.redo();
+        assert!(dominated_by(pixel(&c2.frame, 38, 38, 64), [0, 255, 0, 255]));
+        // and undo still steps back within the restored history
+        c2.undo();
+        c2.undo();
+        assert!(dominated_by(pixel(&c2.frame, 11, 11, 64), [255, 0, 0, 255]),
+            "undo after restore must replay the fresh background");
+    }
+
+    #[test]
+    fn take_history_empties_the_canvas() {
+        let img = img_argb(32, 32, [0, 0, 255, 255]);
+        let mut c = Canvas::new(&img, 32, 32).unwrap();
+        c.begin_step();
+        c.stroke_segment(0.0, 0.0, 10.0, 10.0, 2.0, [0, 255, 0, 255]);
+        c.end_step();
+        let (history, redo) = c.take_history();
+        assert_eq!(history.len(), 1, "the committed drag was taken");
+        assert!(redo.is_empty());
+        assert!(c.undo().is_none(), "nothing left to undo after take");
+        // restoring nothing is a no-op
+        assert!(!c.restore(Vec::new(), Vec::new()));
     }
 }

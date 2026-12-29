@@ -51,7 +51,9 @@ CONTROL (while running):
     kill -USR2 <pid>      clear annotations
 
 IN-SESSION KEYS (while drawing):
-    q (or Esc)            stop drawing (restores the screen)
+    q (or Esc)            stop drawing (the drawing is kept and shown again
+                          when you re-open, until the daemon exits)
+    shift+q (shift+Esc)   stop drawing and erase it (nothing on re-open)
     u                     undo the last stroke (drag); also undoes a clear
     shift+u               redo what was undone
     c                     clear annotations
@@ -236,5 +238,5 @@ fn main() {
             break;
         }
     }
-    state.deactivate();
+    state.deactivate(true);
 }
